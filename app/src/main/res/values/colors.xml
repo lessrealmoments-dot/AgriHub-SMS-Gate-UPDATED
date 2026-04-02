@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="primary_green">#1A4D2E</color>
+    <color name="secondary_green">#2D8653</color>
+    <color name="server_live_label_bg">#2D8653</color>
+    <color name="server_preview_label_bg">#D97706</color>
+    <color name="background_cream">#F5F5F0</color>
+    <color name="card_white">#FFFFFF</color>
+    <color name="text_dark">#334155</color>
+    <color name="text_muted">#64748B</color>
+    <color name="bubble_incoming">#E2E8F0</color>
+</resources>
