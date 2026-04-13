@@ -201,7 +201,7 @@ public final class SmsApiClient {
     }
 
     public static void fetchPendingQueue(Context ctx, StringCallback cb) {
-        authorizedGet(ctx, "/api/sms/queue/pending?limit=10", cb);
+        authorizedGet(ctx, "/api/sms/queue/pending?limit=50", cb);
     }
 
     public static void markSent(Context ctx, String id, StringCallback cb) {

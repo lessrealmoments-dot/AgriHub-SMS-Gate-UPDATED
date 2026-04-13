@@ -209,7 +209,7 @@ public final class SentSmsObserver {
         String[] selectionArgs = new String[]{String.valueOf(lastProcessedSmsId)};
         Cursor cursor = null;
         try {
-            cursor = resolver.query(SENT_URI, projection, selection, selectionArgs, Telephony.Sms.Sent.DEFAULT_SORT_ORDER);
+            cursor = resolver.query(SENT_URI, projection, selection, selectionArgs, BaseColumns._ID + " ASC");
             if (cursor == null) {
                 SmsGatewayService.addLogLine("SentObserver: cursor null — possible READ_SMS permission denied");
                 return;

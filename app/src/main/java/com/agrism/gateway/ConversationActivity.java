@@ -1,6 +1,12 @@
 package com.agrism.gateway;
 
+import android.Manifest;
+import android.content.pm.PackageManager;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.telephony.SmsManager;
 import android.text.TextUtils;
 import android.widget.EditText;
 import android.widget.Toast;
@@ -9,8 +15,11 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.IntentFilter;
 
+import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.content.ContextCompat;
+import androidx.room.InvalidationTracker;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
@@ -22,6 +31,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.UUID;
 
 public class ConversationActivity extends AppCompatActivity {
     public static final String EXTRA_PHONE = "phone";
@@ -40,6 +50,16 @@ public class ConversationActivity extends AppCompatActivity {
     private RecyclerView recycler;
     private EditText editMessage;
     private BroadcastReceiver refreshReceiver;
+    private final Handler refreshHandler = new Handler(Looper.getMainLooper());
+    private final Runnable debouncedReload = new Runnable() {
+        @Override
+        public void run() {
+            if (isFinishing() || isDestroyed()) return;
+            loadMessages();
+        }
+    };
+    private InvalidationTracker.Observer localMessagesObserver;
+    private boolean refreshReceiverRegistered;
 
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
@@ -92,29 +112,91 @@ public class ConversationActivity extends AppCompatActivity {
                     Toast.makeText(this, "Not logged in", Toast.LENGTH_SHORT).show();
                     return;
                 }
-                saveManualMessageLocal(msg);
-                send.setEnabled(false);
-                SmsApiClient.postManualSend(this, phone, customerName, msg, customerId, branchId,
-                        new SmsApiClient.StringCallback() {
-                            @Override
-                            public void onSuccess(String body) {
-                                runOnUiThread(() -> {
-                                    send.setEnabled(true);
-                                    editMessage.setText("");
-                                    loadMessages();
-                                });
-                            }
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.SEND_SMS)
+                        != PackageManager.PERMISSION_GRANTED) {
+                    Toast.makeText(this, "SEND_SMS permission is required to send messages",
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                if (!SmsRoleHelper.isDefaultSmsApp(this)) {
+                    SmsGatewayService.addLogLine("Conversation send: not default SMS app — sent box sync may be unreliable");
+                }
 
-                            @Override
-                            public void onFailure(String message) {
+                String dest = phoneKey;
+                if (TextUtils.isEmpty(dest)) {
+                    dest = PhoneNormalizer.normalizeForBackend(phone);
+                }
+                if (TextUtils.isEmpty(dest)) {
+                    Toast.makeText(this, "Invalid phone number", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+
+                SmsManager sm = getSmsManager();
+                if (sm == null) {
+                    Toast.makeText(this, "SMS not available on this device", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+
+                send.setEnabled(false);
+                try {
+                    ArrayList<String> parts = sm.divideMessage(msg);
+                    int n = parts != null ? parts.size() : 1;
+                    if (n < 1) n = 1;
+                    if (parts != null && parts.size() > 1) {
+                        sm.sendMultipartTextMessage(dest, null, parts, null, null);
+                    } else {
+                        sm.sendTextMessage(dest, null, msg, null, null);
+                    }
+                    SmsGatewayService.addLogLine("Conversation send via SmsManager to=" + dest);
+                    editMessage.setText("");
+                    // Fingerprint so SentSmsObserver skips the matching content://sms/sent row (no duplicate LocalMessage).
+                    SentSmsBackendGuard.recordBackendSend(null, dest, msg);
+                    final long sentAt = System.currentTimeMillis();
+                    new Thread(() -> {
+                        try {
+                            LocalMessageDatabase db = SmsGatewayService.getLocalDb();
+                            if (db == null) {
                                 runOnUiThread(() -> {
-                                    send.setEnabled(true);
-                                    Toast.makeText(ConversationActivity.this, message,
-                                            Toast.LENGTH_LONG).show();
-                                    SmsGatewayService.addLogLine("Manual send: " + message);
+                                    if (!isFinishing() && !isDestroyed()) loadMessages();
                                 });
+                                return;
                             }
+                            LocalMessage m = new LocalMessage();
+                            m.id = UUID.randomUUID().toString();
+                            m.phone = phoneKey;
+                            m.message = msg;
+                            m.direction = "out";
+                            m.source = "device";
+                            m.status = LocalMessage.Status.PENDING_SYNC;
+                            m.createdAt = sentAt;
+                            m.syncedAt = 0L;
+                            m.retryCount = 0;
+                            m.errorMsg = null;
+                            m.queueId = null;
+                            db.localMessageDao().insert(m);
+                        } catch (Exception e) {
+                            SmsGatewayService.addLogLine("Conversation save local: " + e.getMessage());
+                        }
+                        runOnUiThread(() -> {
+                            if (!isFinishing() && !isDestroyed()) loadMessages();
                         });
+                    }, "conversation-save-sent").start();
+
+                    android.content.Intent refresh = new android.content.Intent(GatewayIntents.ACTION_REFRESH_CONVERSATIONS);
+                    refresh.setPackage(getPackageName());
+                    sendBroadcast(refresh);
+
+                    SmsGatewayService.triggerSyncNow();
+                    new Handler(Looper.getMainLooper()).postDelayed(
+                            () -> SmsGatewayService.triggerSyncNow(), 600);
+                } catch (Exception e) {
+                    Toast.makeText(this,
+                            e.getMessage() != null ? e.getMessage() : "Send failed",
+                            Toast.LENGTH_LONG).show();
+                    SmsGatewayService.addLogLine("Conversation send failed: " + e.getMessage());
+                } finally {
+                    send.setEnabled(true);
+                }
             } catch (Exception e) {
                 send.setEnabled(true);
                 Toast.makeText(this, e.getMessage(), Toast.LENGTH_SHORT).show();
@@ -129,8 +211,7 @@ public class ConversationActivity extends AppCompatActivity {
         refreshReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(android.content.Context context, android.content.Intent intent) {
-                if (isFinishing() || isDestroyed()) return;
-                loadMessages();
+                scheduleConversationReload();
             }
         };
     }
@@ -144,73 +225,129 @@ public class ConversationActivity extends AppCompatActivity {
     @Override
     protected void onStart() {
         super.onStart();
-        if (refreshReceiver == null) return;
-        IntentFilter f = new IntentFilter(GatewayIntents.ACTION_REFRESH_CONVERSATIONS);
-        if (android.os.Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(refreshReceiver, f, Context.RECEIVER_NOT_EXPORTED);
-        } else {
-            registerReceiver(refreshReceiver, f);
-        }
+        registerConversationRefreshPipeline();
     }
 
     @Override
     protected void onStop() {
-        try {
-            if (refreshReceiver != null) unregisterReceiver(refreshReceiver);
-        } catch (Exception ignored) {
-        }
+        unregisterConversationRefreshPipeline();
         super.onStop();
     }
 
-    private void loadMessages() {
-        try {
-            loadLocalMessages();
-            // IMPORTANT: use the exact phone key provided by the backend conversation summary.
-            // Server-side routing expects the same key.
-            String path = SmsApiClient.encodePhoneForPath(phone);
-            SmsApiClient.fetchConversationMessages(getApplicationContext(), path,
-                    new SmsApiClient.StringCallback() {
-                        @Override
-                        public void onSuccess(String body) {
-                            runOnUiThread(() -> mergeServerMessages(body));
-                        }
+    /**
+     * Coalesces rapid DB/broadcast events; reload still merges local + server like {@link #loadMessages()}.
+     */
+    private void scheduleConversationReload() {
+        refreshHandler.removeCallbacks(debouncedReload);
+        refreshHandler.postDelayed(debouncedReload, 200);
+    }
 
-                        @Override
-                        public void onFailure(String message) {
-                            runOnUiThread(() -> {
-                                SmsGatewayService.addLogLine("Conversation load: " + message);
-                                adapter.notifyDataSetChanged();
-                            });
-                        }
-                    });
-        } catch (Exception e) {
-            SmsGatewayService.addLogLine("loadMessages: " + e.getMessage());
+    private void registerConversationRefreshPipeline() {
+        if (refreshReceiver != null && !refreshReceiverRegistered) {
+            IntentFilter f = new IntentFilter(GatewayIntents.ACTION_REFRESH_CONVERSATIONS);
+            try {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    getApplicationContext().registerReceiver(refreshReceiver, f, Context.RECEIVER_NOT_EXPORTED);
+                } else {
+                    getApplicationContext().registerReceiver(refreshReceiver, f);
+                }
+                refreshReceiverRegistered = true;
+            } catch (Exception e) {
+                SmsGatewayService.addLogLine("Conversation refresh receiver: " + e.getMessage());
+            }
+        }
+        if (localMessagesObserver == null) {
+            localMessagesObserver = new InvalidationTracker.Observer("local_messages") {
+                @Override
+                public void onInvalidated(@NonNull Set<String> tables) {
+                    scheduleConversationReload();
+                }
+            };
+            try {
+                LocalMessageDatabase db = LocalMessageDatabase.getInstance(getApplicationContext());
+                db.getInvalidationTracker().addObserver(localMessagesObserver);
+            } catch (Exception e) {
+                localMessagesObserver = null;
+                SmsGatewayService.addLogLine("Conversation room observer: " + e.getMessage());
+            }
         }
     }
 
-    private void loadLocalMessages() {
-        new Thread(() -> {
+    private void unregisterConversationRefreshPipeline() {
+        refreshHandler.removeCallbacks(debouncedReload);
+        if (refreshReceiver != null && refreshReceiverRegistered) {
             try {
-                LocalMessageDatabase db = SmsGatewayService.getLocalDb();
-                if (db == null) return;
-                List<LocalMessage> localRows = db.localMessageDao().getByPhone(phoneKey);
-                List<SmsApiClient.ChatMessage> local = new ArrayList<>();
-                for (LocalMessage m : localRows) {
-                    local.add(new SmsApiClient.ChatMessage(
-                            m.createdAt,
-                            m.phone,
-                            m.message,
-                            "out".equalsIgnoreCase(m.direction) ? "out" : "in",
-                            String.valueOf(m.createdAt),
-                            "",
-                            m.status
-                    ));
-                }
-                runOnUiThread(() -> applyLocalMessages(local));
-            } catch (Exception e) {
-                SmsGatewayService.addLogLine("loadLocalMessages: " + e.getMessage());
+                getApplicationContext().unregisterReceiver(refreshReceiver);
+            } catch (Exception ignored) {
             }
-        }, "conversation-local-load").start();
+            refreshReceiverRegistered = false;
+        }
+        if (localMessagesObserver != null) {
+            try {
+                LocalMessageDatabase db = LocalMessageDatabase.getInstance(getApplicationContext());
+                db.getInvalidationTracker().removeObserver(localMessagesObserver);
+            } catch (Exception ignored) {
+            }
+            localMessagesObserver = null;
+        }
+    }
+
+    /**
+     * Loads local Room rows first, applies them on the UI thread, then fetches server messages and merges.
+     * Avoids a race where an early server response merged into {@code messages} was wiped when
+     * {@link #applyLocalMessages} ran later and called {@code messages.clear()}.
+     */
+    private void loadMessages() {
+        try {
+            new Thread(() -> {
+                List<SmsApiClient.ChatMessage> local = new ArrayList<>();
+                try {
+                    LocalMessageDatabase db = SmsGatewayService.getLocalDb();
+                    if (db != null) {
+                        List<LocalMessage> localRows = db.localMessageDao().getByPhone(phoneKey);
+                        for (LocalMessage m : localRows) {
+                            local.add(new SmsApiClient.ChatMessage(
+                                    m.createdAt,
+                                    m.phone,
+                                    m.message,
+                                    "out".equalsIgnoreCase(m.direction) ? "out" : "in",
+                                    String.valueOf(m.createdAt),
+                                    "",
+                                    m.status
+                            ));
+                        }
+                    }
+                } catch (Exception e) {
+                    SmsGatewayService.addLogLine("loadMessages local: " + e.getMessage());
+                }
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    applyLocalMessages(local);
+                    String path = SmsApiClient.encodePhoneForPath(phone);
+                    SmsApiClient.fetchConversationMessages(getApplicationContext(), path,
+                            new SmsApiClient.StringCallback() {
+                                @Override
+                                public void onSuccess(String body) {
+                                    runOnUiThread(() -> {
+                                        if (isFinishing() || isDestroyed()) return;
+                                        mergeServerMessages(body);
+                                    });
+                                }
+
+                                @Override
+                                public void onFailure(String message) {
+                                    runOnUiThread(() -> {
+                                        if (isFinishing() || isDestroyed()) return;
+                                        SmsGatewayService.addLogLine("Conversation load: " + message);
+                                        adapter.notifyDataSetChanged();
+                                    });
+                                }
+                            });
+                });
+            }, "conversation-load").start();
+        } catch (Exception e) {
+            SmsGatewayService.addLogLine("loadMessages: " + e.getMessage());
+        }
     }
 
     private void applyLocalMessages(List<SmsApiClient.ChatMessage> local) {
@@ -262,27 +399,16 @@ public class ConversationActivity extends AppCompatActivity {
         }
     }
 
-    private void saveManualMessageLocal(String msg) {
+    @Nullable
+    private SmsManager getSmsManager() {
         try {
-            LocalMessageDatabase db = SmsGatewayService.getLocalDb();
-            if (db == null) return;
-            new Thread(() -> {
-                try {
-                    LocalMessage m = new LocalMessage();
-                    m.id = java.util.UUID.randomUUID().toString();
-                    m.phone = phoneKey;
-                    m.message = msg;
-                    m.direction = "out";
-                    m.source = "device";
-                    m.status = LocalMessage.Status.SYNCED;
-                    m.createdAt = System.currentTimeMillis();
-                    m.syncedAt = m.createdAt;
-                    m.retryCount = 0;
-                    db.localMessageDao().insert(m);
-                } catch (Exception ignored) {
-                }
-            }, "save-manual-local").start();
-        } catch (Exception ignored) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                SmsManager sm = getSystemService(SmsManager.class);
+                if (sm != null) return sm;
+            }
+            return SmsManager.getDefault();
+        } catch (Exception e) {
+            return SmsManager.getDefault();
         }
     }
 }

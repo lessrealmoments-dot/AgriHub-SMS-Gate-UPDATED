@@ -28,7 +28,7 @@ public final class GatewayPrefs {
     public static final String KEY_SERVER_URL_LEGACY = "server_url";
 
     public static final String SERVER_LIVE = "https://agri-books.com";
-    public static final String SERVER_PREVIEW = "https://agri-sms-hub.preview.emergentagent.com";
+    public static final String SERVER_PREVIEW = "https://sms-sync-debug.preview.emergentagent.com";
 
     /** Used to request IGNORE_BATTERY_OPTIMIZATIONS only once (dedicated store phone flow). */
     public static final String KEY_BATTERY_OPT_PROMPTED = "battery_opt_prompted";
